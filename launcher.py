@@ -26,6 +26,7 @@ import datetime
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(HERE, "assets")
 WRITE_DIR = (os.path.dirname(sys.executable)
              if getattr(sys, "frozen", False) else HERE)
 LOG_PATH = os.path.join(WRITE_DIR, "launcher_error.log")
@@ -52,9 +53,11 @@ sys.excepthook = _report_exception
 
 sys.path.insert(0, HERE)          # 使 headcam / teleprompter 可作为包导入
 
-from PySide6.QtGui import QAction  # noqa: E402
-from PySide6.QtWidgets import (QApplication, QMenu, QStyle,
-                               QSystemTrayIcon)  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QAction, QFont, QPixmap  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
+                               QMenu, QPushButton, QStyle, QSystemTrayIcon,
+                               QVBoxLayout)  # noqa: E402
 
 import headcam.headcam as cam_mod        # noqa: E402
 import teleprompter.teleprompter as tp_mod  # noqa: E402
@@ -81,6 +84,89 @@ def _acquire_singleton():
     return None
 
 
+class AboutDialog(QDialog):
+    """作者介绍与联系二维码；Qt.Tool 避免产生第二个任务栏图标。"""
+
+    AUTHOR_INTRO = "我是躬行者，全网统一昵称科学老师学AI，AI赋能教育领航探索者"
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("关于作者")
+        self.setWindowFlags(self.windowFlags()
+                            | Qt.WindowType.Tool
+                            | Qt.WindowType.WindowStaysOnTopHint)
+        self.setFixedSize(520, 440)
+        self.setStyleSheet("""
+            QDialog { background: #f5f5f7; color: #202124; }
+            QLabel#qrCard {
+                background: white;
+                border: 1px solid #dedee3;
+                border-radius: 12px;
+                padding: 10px;
+            }
+            QPushButton {
+                background: #386fd6; color: white; border: none;
+                border-radius: 7px; padding: 7px 24px;
+            }
+            QPushButton:hover { background: #2d5fbd; }
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 16)
+        root.setSpacing(10)
+
+        title = QLabel("关于作者")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setFont(QFont("Microsoft YaHei", 20, QFont.Weight.Bold))
+        root.addWidget(title)
+
+        intro = QLabel(self.AUTHOR_INTRO)
+        intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        intro.setWordWrap(True)
+        intro.setFont(QFont("Microsoft YaHei", 11))
+        root.addWidget(intro)
+
+        qr_row = QHBoxLayout()
+        qr_row.setSpacing(24)
+        qr_row.addLayout(self._qr_block(
+            os.path.join(ASSETS_DIR, "author_wechat.png"), "微信"))
+        qr_row.addLayout(self._qr_block(
+            os.path.join(ASSETS_DIR, "official_account.jpg"), "微信公众号"))
+        root.addLayout(qr_row)
+
+        hint = QLabel("使用微信扫一扫，欢迎交流与关注")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet("color: #6d6d73;")
+        root.addWidget(hint)
+
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedWidth(96)
+        close_btn.clicked.connect(self.close)
+        root.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+    @staticmethod
+    def _qr_block(path, caption):
+        block = QVBoxLayout()
+        block.setSpacing(6)
+        image = QLabel()
+        image.setObjectName("qrCard")
+        image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        image.setFixedSize(204, 204)
+        pixmap = QPixmap(path)
+        if pixmap.isNull():
+            image.setText("二维码资源缺失")
+        else:
+            image.setPixmap(pixmap.scaled(
+                180, 180, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+        label = QLabel(caption)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setFont(QFont("Microsoft YaHei", 11, QFont.Weight.Bold))
+        block.addWidget(image)
+        block.addWidget(label)
+        return block
+
+
 class ToolController:
     """统一管理三个工具和常驻主托盘。"""
 
@@ -90,6 +176,7 @@ class ToolController:
         self.cam = None
         self.tp = None
         self.keyshow = None
+        self._about_dialog = None
         self._quitting = False
         self._build_tray()
 
@@ -131,6 +218,9 @@ class ToolController:
             hold_menu.addAction(action)
             self._hold_actions.append((ms, action))
         menu.addSeparator()
+        act_about = QAction("关于作者…", menu)
+        act_about.triggered.connect(self.show_about)
+        menu.addAction(act_about)
         act_quit = QAction("退出全部", menu)
         act_quit.triggered.connect(self.quit_all)
         menu.addAction(act_quit)
@@ -139,6 +229,13 @@ class ToolController:
         self.tray.show()
         # 保留菜单对象的 Python 引用，避免被提前回收。
         self._tray_menu = menu
+
+    def show_about(self, _checked=False):
+        if self._about_dialog is None:
+            self._about_dialog = AboutDialog()
+        self._about_dialog.show()
+        self._about_dialog.raise_()
+        self._about_dialog.activateWindow()
 
     def _sync_tray_actions(self):
         self.act_cam.setChecked(self.cam is not None and self.cam.isVisible())

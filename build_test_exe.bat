@@ -27,6 +27,7 @@ if errorlevel 1 (
   --windowed ^
   --name "直播工具箱_测试版" ^
   --paths "%~dp0headcam\pylibs" ^
+  --add-data "%~dp0assets;assets" ^
   --add-data "%~dp0headcam\face_detection_yunet_2023mar.onnx;headcam" ^
   "%~dp0launcher.py"
 
