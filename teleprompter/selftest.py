@@ -11,6 +11,7 @@ if os.path.isdir(os.path.join(HERE, "..", "headcam", "pylibs")):
 from teleprompter import (  # noqa: E402
     DEFAULT_CONFIG, load_config, save_config, load_script, save_script,
     set_capture_excluded, get_capture_excluded,
+    set_mouse_passthrough, get_mouse_passthrough,
     SPEED_MIN, SPEED_MAX, FONT_MIN, FONT_MAX,
 )
 
@@ -65,6 +66,8 @@ def test_affinity_guard():
     print("[4] 录屏隐藏 API 容错")
     check("空句柄不崩溃", set_capture_excluded(0, True) is False)
     check("查询空句柄返回 False", get_capture_excluded(0) is False)
+    check("穿透空句柄不崩溃", set_mouse_passthrough(0, True) is False)
+    check("查询穿透空句柄返回 False", get_mouse_passthrough(0) is False)
 
 
 def test_ranges():
@@ -75,12 +78,11 @@ def test_ranges():
 
 def test_resize():
     print("[6] 四边/四角拖拽调整大小")
-    import ctypes
     from PySide6.QtWidgets import QApplication, QWidget
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QMouseEvent, QWheelEvent
     from teleprompter import (TeleprompterWindow, load_config, MIN_W, MIN_H,
-                              WM_NCHITTEST, HTTRANSPARENT)
+                              get_mouse_passthrough)
 
     app = QApplication.instance() or QApplication([])
     win = TeleprompterWindow(load_config())
@@ -190,34 +192,26 @@ def test_resize():
     # 穿透只针对字幕区域；控制条始终保留鼠标操作能力。
     win.set_click_through(True)
     check("字幕穿透状态已开启", win._click_through is True)
-    check("控制条位于字幕上方", win.bar.geometry().top() < win.text.geometry().top())
+    check("独立控制条贴在字幕顶部",
+          win.bar.pos() == win.pos() and win.bar.width() == win.width()
+          and win.text.geometry().top() >= win.bar.height())
     check("控制条保持鼠标响应",
           not win.bar.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-    check("窗口没有整体穿透",
-          not win.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-          and not bool(win.windowFlags() & Qt.WindowType.WindowTransparentForInput))
-
-    send_message = ctypes.windll.user32.SendMessageW
-    send_message.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                             ctypes.c_size_t, ctypes.c_ssize_t]
-    send_message.restype = ctypes.c_ssize_t
-
-    def native_hit(local):
-        gp = win.mapToGlobal(local)
-        packed = ((gp.y() & 0xFFFF) << 16) | (gp.x() & 0xFFFF)
-        return send_message(int(win.winId()), WM_NCHITTEST, 0, packed)
-
-    check("字幕区域原生命中穿透",
-          native_hit(QPoint(win.width() // 2, win.bar.height() + 30))
-          == HTTRANSPARENT)
-    check("顶部控制条原生命中不穿透",
-          native_hit(QPoint(win.width() // 2, win.bar.height() // 2))
-          != HTTRANSPARENT)
+    check("字幕主体启用跨进程穿透",
+          get_mouse_passthrough(int(win.winId())))
+    check("顶部控制条没有穿透",
+          not get_mouse_passthrough(int(win.bar.winId())))
+    sb.setValue(max(0, sb.maximum() // 3))
+    before_tick = sb.value()
+    win._playing = True
+    win._timer.start()
+    win._scroll_tick()
+    check("穿透后滚动定时器仍运行",
+          win._timer.isActive() and sb.value() >= before_tick)
     win.set_click_through(False)
     check("关闭字幕穿透", win._click_through is False)
-    check("关闭后字幕区域恢复命中",
-          native_hit(QPoint(win.width() // 2, win.bar.height() + 30))
-          != HTTRANSPARENT)
+    check("关闭后字幕主体恢复鼠标输入",
+          not get_mouse_passthrough(int(win.winId())))
     win.close()
 
 

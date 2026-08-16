@@ -16,7 +16,6 @@ Windows 录口播视频用的桌面提词器：
     python teleprompter.py --reset    # 重置保存的配置
 """
 import ctypes
-import ctypes.wintypes
 import json
 import os
 import sys
@@ -26,7 +25,7 @@ try:
     from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QPainter,
                                QCursor)
     from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog,
-                                   QHBoxLayout, QLabel, QMenu, QPlainTextEdit,
+                                   QHBoxLayout, QLabel, QLayout, QMenu, QPlainTextEdit,
                                    QPushButton, QTextEdit, QVBoxLayout, QWidget)
 except ImportError:  # pylint: disable=wrong-import-position
     QApplication = None
@@ -50,8 +49,13 @@ except Exception:  # noqa: BLE001
 # SetWindowDisplayAffinity 取值（winuser.h）
 WDA_NONE = 0x0
 WDA_EXCLUDEFROMCAPTURE = 0x11      # Win10 2004+：对屏幕捕获/录屏不可见
-WM_NCHITTEST = 0x0084
-HTTRANSPARENT = -1
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 MIN_W, MIN_H = 320, 200
 SPEED_MIN, SPEED_MAX, SPEED_STEP = 5, 240, 10
@@ -156,6 +160,53 @@ def get_capture_excluded(hwnd):
         return False
 
 
+def set_mouse_passthrough(hwnd, enabled):
+    """用 Windows 扩展样式切换真正的跨进程鼠标穿透。"""
+    if not hwnd or sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        get_style = user32.GetWindowLongPtrW
+        set_style = user32.SetWindowLongPtrW
+        set_pos = user32.SetWindowPos
+        get_style.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_style.restype = ctypes.c_ssize_t
+        set_style.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        set_style.restype = ctypes.c_ssize_t
+        set_pos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_uint]
+        set_pos.restype = ctypes.c_bool
+        style = get_style(hwnd, GWL_EXSTYLE)
+        wanted = ((style | WS_EX_TRANSPARENT) if enabled
+                  else (style & ~WS_EX_TRANSPARENT))
+        if wanted != style:
+            ctypes.set_last_error(0)
+            previous = set_style(hwnd, GWL_EXSTYLE, wanted)
+            if previous == 0 and ctypes.get_last_error() != 0:
+                return False
+            set_pos(
+                hwnd, None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        return get_mouse_passthrough(hwnd) == bool(enabled)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def get_mouse_passthrough(hwnd):
+    """查询窗口是否设置了 WS_EX_TRANSPARENT。"""
+    if not hwnd or sys.platform != "win32":
+        return False
+    try:
+        get_style = ctypes.windll.user32.GetWindowLongPtrW
+        get_style.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_style.restype = ctypes.c_ssize_t
+        return bool(get_style(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # --------------------------------------------------------------------------
 # 编辑文稿对话框
 # --------------------------------------------------------------------------
@@ -203,6 +254,7 @@ class TeleprompterWindow(QWidget):
         self._click_through = False
         self._drag = None
         self._resize = None          # (mode, start_global, start_geo)
+        self._mouse_grabber = None
         self._scroll_frac = 0.0
         self._keyshow = None         # 可选组件：按键显示
 
@@ -222,6 +274,9 @@ class TeleprompterWindow(QWidget):
         # 统一鼠标交互：过滤整个窗口（含 QTextEdit 视口等子控件）的鼠标事件。
         # 否则子控件会把按下事件吃掉，边缘拖拽缩放 / 拖动窗口都会失效。
         self.installEventFilter(self)
+        self.bar.installEventFilter(self)
+        self.lbl_speed.installEventFilter(self)
+        self.lbl_font.installEventFilter(self)
         # 开启鼠标跟踪：悬停移动事件也要能收到，才能在贴边时切换缩放光标
         self.setMouseTracking(True)
         self.text.setMouseTracking(True)
@@ -245,6 +300,9 @@ class TeleprompterWindow(QWidget):
         self._timer.timeout.connect(self._scroll_tick)
 
         self.show()
+        self._sync_bar_geometry()
+        self.bar.show()
+        self.bar.raise_()
         # 显示后立即应用“录屏隐藏”（窗口句柄此时才有效）
         self._apply_affinity()
         if self._playing:
@@ -256,11 +314,21 @@ class TeleprompterWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        bar = QWidget()
+        bar_flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self.cfg.get("topmost", True):
+            bar_flags |= Qt.WindowType.WindowStaysOnTopHint
+        # 控制条是独立的原生工具窗口。这样字幕主体可以整体使用
+        # WS_EX_TRANSPARENT 穿透，控制条仍能正常接收鼠标。
+        bar = QWidget(self, bar_flags)
         bar.setFixedHeight(34)
         bar.setObjectName("TPBar")
+        bar.setWindowTitle(f"{APP_NAME}控制条")
+        bar.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.bar = bar
         blay = QHBoxLayout(bar)
+        # 独立顶栏必须严格跟随字幕窗口宽度；窄窗口允许末端按钮被裁切，
+        # 不能让布局的最小建议宽度把顶栏撑出字幕区域。
+        blay.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         blay.setContentsMargins(6, 2, 6, 2)
         blay.setSpacing(4)
 
@@ -308,7 +376,7 @@ class TeleprompterWindow(QWidget):
         blay.addStretch(1)
         blay.addWidget(self.btn_edit)
         blay.addWidget(self.btn_excl)
-        lay.addWidget(bar)
+        lay.addSpacing(bar.height())
 
         self.text = QTextEdit()
         self.text.setReadOnly(True)
@@ -413,26 +481,13 @@ class TeleprompterWindow(QWidget):
     def set_click_through(self, on):
         """只让字幕区域忽略鼠标输入；顶部控制条始终可以操作。"""
         on = bool(on)
-        self._click_through = on
-        self.btn_through.setChecked(on)
-        # 触发一次系统命中测试刷新。具体区域判断在 nativeEvent 中完成，
-        # 不修改整个窗口的输入标志，因此按钮不会跟着失去鼠标响应。
-        self.update()
-
-    def nativeEvent(self, event_type, message):  # noqa: N802
-        """穿透模式下，字幕区返回 HTTRANSPARENT，顶部控制条保持可点击。"""
-        if self._click_through and sys.platform == "win32":
-            try:
-                msg = ctypes.wintypes.MSG.from_address(int(message))
-                if msg.message == WM_NCHITTEST:
-                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                    local = self.mapFromGlobal(QPoint(x, y))
-                    if not self.bar.geometry().contains(local):
-                        return True, HTTRANSPARENT
-            except (TypeError, ValueError, OSError):
-                pass
-        return super().nativeEvent(event_type, message)
+        ok = set_mouse_passthrough(int(self.winId()), on)
+        # 开启失败时保持可操作状态，避免按钮显示已开启但实际没有穿透。
+        self._click_through = on if ok else False
+        self.btn_through.blockSignals(True)
+        self.btn_through.setChecked(self._click_through)
+        self.btn_through.blockSignals(False)
+        self.bar.raise_()
 
     # ---------------- 文字 ----------------
     def edit_text(self):
@@ -464,8 +519,9 @@ class TeleprompterWindow(QWidget):
     # ---------------- 录屏隐藏 ----------------
     def _apply_affinity(self):
         ok = set_capture_excluded(int(self.winId()), self._exclude)
+        bar_ok = set_capture_excluded(int(self.bar.winId()), self._exclude)
         self.btn_excl.setChecked(self._exclude)
-        if not ok:
+        if not (ok and bar_ok):
             self.btn_excl.setToolTip(
                 "录屏隐藏不可用：需要 Windows 10 2004 及以上版本")
 
@@ -479,10 +535,18 @@ class TeleprompterWindow(QWidget):
     def set_topmost(self, on):
         self.cfg["topmost"] = bool(on)
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        bar_flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self.cfg["topmost"]:
             flags |= Qt.WindowType.WindowStaysOnTopHint
+            bar_flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
+        self.bar.setWindowFlags(bar_flags)
         self.show()
+        self._sync_bar_geometry()
+        self.bar.show()
+        self.bar.raise_()
+        if self._click_through:
+            set_mouse_passthrough(int(self.winId()), True)
         self._apply_affinity()      # 重建窗口后重新应用录屏隐藏
         save_config(self.cfg)
 
@@ -490,6 +554,19 @@ class TeleprompterWindow(QWidget):
         self.cfg["opacity"] = max(0.05, min(1.0, float(v)))
         self._apply_opacity()
         save_config(self.cfg)
+
+    def _sync_bar_geometry(self):
+        """让独立控制条始终贴在字幕窗口顶部。"""
+        if hasattr(self, "bar"):
+            self.bar.setGeometry(self.x(), self.y(), self.width(), self.bar.height())
+
+    def moveEvent(self, event):  # noqa: N802
+        self._sync_bar_geometry()
+        super().moveEvent(event)
+
+    def resizeEvent(self, event):  # noqa: N802
+        self._sync_bar_geometry()
+        super().resizeEvent(event)
 
     def _center_on_screen(self):
         scr = QGuiApplication.primaryScreen()
@@ -564,7 +641,10 @@ class TeleprompterWindow(QWidget):
                 else:
                     self._drag = gpos - self.frameGeometry().topLeft()
                 # 抓取鼠标：拖动/缩放时即使移出窗口也能持续收到移动事件
-                self.grabMouse()
+                self._mouse_grabber = (
+                    self.bar if (obj is self.bar or self.bar.isAncestorOf(obj))
+                    else self)
+                self._mouse_grabber.grabMouse()
                 return True      # 吞掉，避免子控件（文本视口）也响应
             if event.button() == Qt.MouseButton.RightButton:
                 self._show_menu(gpos)
@@ -586,10 +666,13 @@ class TeleprompterWindow(QWidget):
                     cur = Qt.CursorShape.ArrowCursor
                 self.setCursor(cur)
                 self.text.viewport().setCursor(cur)
+                self.bar.setCursor(cur)
         elif etype == QEvent.Type.MouseButtonRelease:
             self._drag = None
             self._resize = None
-            self.releaseMouse()  # 未抓取时是空操作，安全
+            if self._mouse_grabber is not None:
+                self._mouse_grabber.releaseMouse()
+                self._mouse_grabber = None
             self._persist()
             return False         # 松开事件让子控件正常处理（如按钮）
         elif etype == QEvent.Type.Wheel:
@@ -714,6 +797,7 @@ class TeleprompterWindow(QWidget):
     def closeEvent(self, event):  # noqa: N802
         self._close_keyshow()
         self._timer.stop()
+        self.bar.close()
         self._persist()
         save_script(self.text.toPlainText())
         super().closeEvent(event)

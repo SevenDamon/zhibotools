@@ -15,7 +15,7 @@
 
 用法:
     python launcher.py             # 同时打开摄像头 + 提词器 + 按键显示
-    python launcher.py --demo      # 摄像头/按键显示用演示画面
+    python launcher.py --developer-demo  # 仅源码调试：模拟摄像头/按键
     python launcher.py --camera 1  # 指定摄像头编号
     python launcher.py --reset     # 重置配置
 """
@@ -374,7 +374,10 @@ def main():
             "直播工具箱", 0x40)
         return 0
     args = [a for a in sys.argv[1:]]
-    demo = "--demo" in args
+    # 演示序列只供源码开发调试。普通的 --demo 参数不再生效，发布版
+    # 也永远不会循环显示 Ctrl/C/Tab/Win+D 等模拟按键。
+    demo = ("--developer-demo" in args
+            and not getattr(sys, "frozen", False))
     camera_index = None
     for i, a in enumerate(args):
         if a == "--camera" and i + 1 < len(args):
