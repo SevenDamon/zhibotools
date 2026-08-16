@@ -16,6 +16,7 @@ Windows 录口播视频用的桌面提词器：
     python teleprompter.py --reset    # 重置保存的配置
 """
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import sys
@@ -49,6 +50,8 @@ except Exception:  # noqa: BLE001
 # SetWindowDisplayAffinity 取值（winuser.h）
 WDA_NONE = 0x0
 WDA_EXCLUDEFROMCAPTURE = 0x11      # Win10 2004+：对屏幕捕获/录屏不可见
+WM_NCHITTEST = 0x0084
+HTTRANSPARENT = -1
 
 MIN_W, MIN_H = 320, 200
 SPEED_MIN, SPEED_MAX, SPEED_STEP = 5, 240, 10
@@ -196,6 +199,8 @@ class TeleprompterWindow(QWidget):
         self._speed = int(config.get("speed", 40))
         self._font_size = int(config.get("font_size", 44))
         self._exclude = bool(config.get("exclude", True))
+        # 穿透是临时交互状态，故意不持久化，避免下次独立启动后完全点不到窗口。
+        self._click_through = False
         self._drag = None
         self._resize = None          # (mode, start_global, start_geo)
         self._scroll_frac = 0.0
@@ -251,19 +256,6 @@ class TeleprompterWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        self.text = QTextEdit()
-        self.text.setReadOnly(True)
-        self.text.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
-        self.text.setStyleSheet(
-            "QTextEdit { background: transparent; border: none;"
-            " color: #f5f5f5; padding: 14px 18px; }"
-            "QTextEdit QAbstractScrollArea::viewport { background: transparent; }")
-        # 视口对鼠标透明：文稿区所有鼠标事件直接落到窗口层，
-        # 由窗口统一处理拖动/缩放（否则视口会把按下事件吃掉）
-        self.text.viewport().setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        lay.addWidget(self.text, 1)
-
         bar = QWidget()
         bar.setFixedHeight(34)
         bar.setObjectName("TPBar")
@@ -292,6 +284,9 @@ class TeleprompterWindow(QWidget):
         self.btn_fplus = self._bar_btn("字+", "增大字号")
         self.btn_fplus.setAutoRepeat(True)
         self.btn_fplus.clicked.connect(lambda: self.change_font(FONT_STEP))
+        self.btn_through = self._bar_btn("鼠标穿透", "开启后鼠标会点击到提词器下方的窗口")
+        self.btn_through.setCheckable(True)
+        self.btn_through.clicked.connect(self.set_click_through)
         self.btn_edit = self._bar_btn("编辑", "编辑提词文字")
         self.btn_edit.clicked.connect(self.edit_text)
         self.btn_excl = self._bar_btn("录屏隐藏", "开关：录屏时是否隐藏本窗口")
@@ -309,10 +304,23 @@ class TeleprompterWindow(QWidget):
         blay.addWidget(self.btn_fminus)
         blay.addWidget(self.lbl_font)
         blay.addWidget(self.btn_fplus)
+        blay.addWidget(self.btn_through)
         blay.addStretch(1)
         blay.addWidget(self.btn_edit)
         blay.addWidget(self.btn_excl)
         lay.addWidget(bar)
+
+        self.text = QTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.text.setStyleSheet(
+            "QTextEdit { background: transparent; border: none;"
+            " color: #f5f5f5; padding: 14px 18px; }"
+            "QTextEdit QAbstractScrollArea::viewport { background: transparent; }")
+        # 视口对鼠标透明：普通模式下由窗口统一处理拖动、缩放和滚轮。
+        self.text.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        lay.addWidget(self.text, 1)
 
     def _apply_opacity(self):
         """按 cfg['opacity']（0.05~1.0）设置背景不透明度：只影响背景，
@@ -400,6 +408,31 @@ class TeleprompterWindow(QWidget):
             "QPushButton:hover { background: rgba(30,125,210,240); }"
             "QPushButton:pressed { background: rgba(18,90,160,240); }"
             "QPushButton:checked { background: rgba(24,110,190,235); }")
+
+    # ---------------- 鼠标穿透 ----------------
+    def set_click_through(self, on):
+        """只让字幕区域忽略鼠标输入；顶部控制条始终可以操作。"""
+        on = bool(on)
+        self._click_through = on
+        self.btn_through.setChecked(on)
+        # 触发一次系统命中测试刷新。具体区域判断在 nativeEvent 中完成，
+        # 不修改整个窗口的输入标志，因此按钮不会跟着失去鼠标响应。
+        self.update()
+
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        """穿透模式下，字幕区返回 HTTRANSPARENT，顶部控制条保持可点击。"""
+        if self._click_through and sys.platform == "win32":
+            try:
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == WM_NCHITTEST:
+                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    local = self.mapFromGlobal(QPoint(x, y))
+                    if not self.bar.geometry().contains(local):
+                        return True, HTTRANSPARENT
+            except (TypeError, ValueError, OSError):
+                pass
+        return super().nativeEvent(event_type, message)
 
     # ---------------- 文字 ----------------
     def edit_text(self):
@@ -516,7 +549,7 @@ class TeleprompterWindow(QWidget):
 
     def eventFilter(self, obj, event):  # noqa: N802
         """窗口级统一鼠标处理（对子控件事件同样生效）：
-        四边/四角拖拽缩放、空白处拖动窗口、右键菜单、滚轮暂停。"""
+        四边/四角拖拽缩放、空白处拖动窗口、右键菜单、滚轮翻阅。"""
         etype = event.type()
         if isinstance(obj, QPushButton):
             # 按钮自己处理点击，不参与拖动/缩放
@@ -560,10 +593,20 @@ class TeleprompterWindow(QWidget):
             self._persist()
             return False         # 松开事件让子控件正常处理（如按钮）
         elif etype == QEvent.Type.Wheel:
-            # 在文稿上滚轮 = 手动翻阅；若正在自动滚动则先暂停
-            if self._playing:
-                self.toggle_play()
-            return False         # 文本继续正常滚动
+            # 文稿视口对鼠标透明，必须在窗口层直接滚动；播放状态与速度保持不变。
+            sb = self.text.verticalScrollBar()
+            pixel_y = event.pixelDelta().y()
+            if pixel_y:
+                delta = -pixel_y
+            else:
+                notches = event.angleDelta().y() / 120.0
+                delta = int(round(-notches * max(48, self._font_size * 2)))
+            if delta:
+                sb.setValue(sb.value() + delta)
+                self._scroll_frac = 0.0
+                event.accept()
+                return True
+            return False
         return super().eventFilter(obj, event)
 
     # ---------------- 菜单 ----------------
@@ -602,6 +645,11 @@ class TeleprompterWindow(QWidget):
         act_excl.setChecked(self._exclude)
         act_excl.toggled.connect(self.toggle_exclude)
 
+        act_through = QAction("鼠标穿透", self)
+        act_through.setCheckable(True)
+        act_through.setChecked(self._click_through)
+        act_through.toggled.connect(self.set_click_through)
+
         act_topmost = QAction("窗口置顶", self)
         act_topmost.setCheckable(True)
         act_topmost.setChecked(bool(self.cfg.get("topmost", True)))
@@ -615,6 +663,7 @@ class TeleprompterWindow(QWidget):
             act.triggered.connect(lambda _=False, vv=v: self.set_opacity(vv / 100.0))
 
         menu.addAction(act_excl)
+        menu.addAction(act_through)
         menu.addAction(act_topmost)
 
         tools = getattr(self, "tools", None)

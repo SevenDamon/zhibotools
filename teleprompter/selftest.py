@@ -75,10 +75,12 @@ def test_ranges():
 
 def test_resize():
     print("[6] 四边/四角拖拽调整大小")
+    import ctypes
     from PySide6.QtWidgets import QApplication, QWidget
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
-    from teleprompter import TeleprompterWindow, load_config, MIN_W, MIN_H
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from teleprompter import (TeleprompterWindow, load_config, MIN_W, MIN_H,
+                              WM_NCHITTEST, HTTRANSPARENT)
 
     app = QApplication.instance() or QApplication([])
     win = TeleprompterWindow(load_config())
@@ -119,15 +121,16 @@ def test_resize():
     drag(txt, (3, geo.height() // 2), (3 - 60, geo.height() // 2))
     g2 = win.geometry()
     check("左边缘拖拽生效", g2.width() == geo.width() + 60 and g2.x() == geo.x() - 60)
-    # 拖上边缘向上 40px
+    # 拖上边缘向上 40px（控制条现在位于顶部）
     geo = win.geometry()
-    drag(txt, (geo.width() // 2, 3), (geo.width() // 2, 3 - 40))
+    drag(bar, (geo.width() // 2, 3), (geo.width() // 2, 3 - 40))
     g3 = win.geometry()
     check("上边缘拖拽生效", g3.height() == geo.height() + 40 and g3.y() == geo.y() - 40)
-    # 拖右下角向外（下边缘在控制条区域，也走真实路由）
+    # 拖右下角向外（下边缘位于字幕区）
     geo = win.geometry()
     dx, dy = 50, 30
-    drag(bar, (geo.width() - 3, 31), (geo.width() - 3 + dx, 31 + dy))
+    drag(txt, (geo.width() - 3, txt.height() - 3),
+         (geo.width() - 3 + dx, txt.height() - 3 + dy))
     g4 = win.geometry()
     check("右下角拖拽生效", g4.width() == geo.width() + dx and g4.height() == geo.height() + dy)
     # 拖到小于最小值 → 被最小值钳制
@@ -142,7 +145,7 @@ def test_resize():
     W, H = win.width(), win.height()
     send(txt, QEvent.MouseMove, QPoint(3, H // 2), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
     check("左边缘悬停=水平缩放光标", win.cursor().shape() == Qt.CursorShape.SizeHorCursor)
-    send(txt, QEvent.MouseMove, QPoint(3, 3), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    send(bar, QEvent.MouseMove, QPoint(3, 3), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
     check("左上角悬停=对角缩放光标", win.cursor().shape() == Qt.CursorShape.SizeFDiagCursor)
     send(txt, QEvent.MouseMove, QPoint(W // 2, H // 2), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
     check("中间悬停=普通箭头", win.cursor().shape() == Qt.CursorShape.ArrowCursor)
@@ -157,6 +160,64 @@ def test_resize():
     send(win, QEvent.MouseButtonRelease, QPoint(-100, H // 2),
          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
     check("松开后释放抓取", QWidget.mouseGrabber() is None)
+
+    # 滚轮可在播放中手动前后调整，且不能改变播放状态或速度。
+    win.text.setPlainText("\n".join(f"第 {i} 行测试文稿" for i in range(120)))
+    app.processEvents()
+    sb = win.text.verticalScrollBar()
+    sb.setValue(sb.maximum() // 2)
+    before = sb.value()
+    speed_before = win._speed
+    win._playing = True
+    wheel_down = QWheelEvent(
+        QPointF(win.width() // 2, win.height() // 2),
+        QPointF(win.mapToGlobal(QPoint(win.width() // 2, win.height() // 2))),
+        QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False)
+    QApplication.sendEvent(win, wheel_down)
+    check("滚轮向下移动文稿", sb.value() > before)
+    check("滚轮不暂停播放", win._playing is True)
+    check("滚轮不改变播放速度", win._speed == speed_before)
+    after_down = sb.value()
+    wheel_up = QWheelEvent(
+        QPointF(win.width() // 2, win.height() // 2),
+        QPointF(win.mapToGlobal(QPoint(win.width() // 2, win.height() // 2))),
+        QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False)
+    QApplication.sendEvent(win, wheel_up)
+    check("滚轮向上移动文稿", sb.value() < after_down)
+
+    # 穿透只针对字幕区域；控制条始终保留鼠标操作能力。
+    win.set_click_through(True)
+    check("字幕穿透状态已开启", win._click_through is True)
+    check("控制条位于字幕上方", win.bar.geometry().top() < win.text.geometry().top())
+    check("控制条保持鼠标响应",
+          not win.bar.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+    check("窗口没有整体穿透",
+          not win.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+          and not bool(win.windowFlags() & Qt.WindowType.WindowTransparentForInput))
+
+    send_message = ctypes.windll.user32.SendMessageW
+    send_message.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                             ctypes.c_size_t, ctypes.c_ssize_t]
+    send_message.restype = ctypes.c_ssize_t
+
+    def native_hit(local):
+        gp = win.mapToGlobal(local)
+        packed = ((gp.y() & 0xFFFF) << 16) | (gp.x() & 0xFFFF)
+        return send_message(int(win.winId()), WM_NCHITTEST, 0, packed)
+
+    check("字幕区域原生命中穿透",
+          native_hit(QPoint(win.width() // 2, win.bar.height() + 30))
+          == HTTRANSPARENT)
+    check("顶部控制条原生命中不穿透",
+          native_hit(QPoint(win.width() // 2, win.bar.height() // 2))
+          != HTTRANSPARENT)
+    win.set_click_through(False)
+    check("关闭字幕穿透", win._click_through is False)
+    check("关闭后字幕区域恢复命中",
+          native_hit(QPoint(win.width() // 2, win.bar.height() + 30))
+          != HTTRANSPARENT)
     win.close()
 
 

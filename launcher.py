@@ -199,6 +199,12 @@ class ToolController:
         self.act_keyshow.triggered.connect(self.toggle_keyshow)
         menu.addAction(self.act_keyshow)
 
+        self.tp_menu = menu.addMenu("提词器设置")
+        self.act_tp_through = QAction("鼠标穿透", self.tp_menu)
+        self.act_tp_through.setCheckable(True)
+        self.act_tp_through.triggered.connect(self._set_tp_click_through)
+        self.tp_menu.addAction(self.act_tp_through)
+
         self.keyshow_menu = menu.addMenu("按键显示设置")
         self.act_keyshow_paused = QAction("暂停显示", self.keyshow_menu)
         self.act_keyshow_paused.setCheckable(True)
@@ -241,6 +247,10 @@ class ToolController:
         self.act_cam.setChecked(self.cam is not None and self.cam.isVisible())
         self.act_tp.setChecked(self.tp is not None and self.tp.isVisible())
         self.act_keyshow.setChecked(self.keyshow is not None)
+        tp_available = self.tp is not None and self.tp.isVisible()
+        self.tp_menu.setEnabled(tp_available)
+        if tp_available:
+            self.act_tp_through.setChecked(self.tp._click_through)
         available = self.keyshow is not None
         self.keyshow_menu.setEnabled(available)
         if available:
@@ -291,6 +301,11 @@ class ToolController:
             self.tp.close()
         else:
             self.open_tp()
+        self._sync_tray_actions()
+
+    def _set_tp_click_through(self, on):
+        if self.tp is not None:
+            self.tp.set_click_through(on)
         self._sync_tray_actions()
 
     # ---------------- 按键显示 ----------------
