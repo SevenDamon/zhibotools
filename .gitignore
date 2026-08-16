@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+
+# Local Python runtime and downloaded wheels
+headcam/.venv/
+headcam/pylibs/
+headcam/wheels/
+
+# Build intermediates and packaged output (EXE is published as a Release asset)
+build/
+dist/
+*.spec
+
+# User/runtime data
+headcam/headcam_config.json
+keyshow/keyshow_config.json
+teleprompter/teleprompter_config.json
+teleprompter/script.txt
+launcher_error.log
+
+# Local historical collaboration notes, not part of the public product
+/协作存档_HeadCam.md

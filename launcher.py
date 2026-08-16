@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+直播工具箱 —— 合并启动器
+=========================
+同时启动多个工具，各自独立开关：
+  * 圆形头部摄像头（HeadCam）：headcam\\headcam.py
+  * 口播提词器（TelePrompter）：teleprompter\\teleprompter.py
+  * 按键显示（KeyShow）：keyshow\\keyshow.py
+
+各组件互不干扰：
+  * 右键各自菜单可“关闭本窗口”（只关自己，其它继续用）
+  * 菜单里可随时“打开/关闭”其它组件
+  * “退出全部”才完全退出程序
+
+用法:
+    python launcher.py             # 同时打开摄像头 + 提词器 + 按键显示
+    python launcher.py --demo      # 摄像头/按键显示用演示画面
+    python launcher.py --camera 1  # 指定摄像头编号
+    python launcher.py --reset     # 重置配置
+"""
+import os
+import sys
+import ctypes
+import datetime
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WRITE_DIR = (os.path.dirname(sys.executable)
+             if getattr(sys, "frozen", False) else HERE)
+LOG_PATH = os.path.join(WRITE_DIR, "launcher_error.log")
+
+
+def _report_exception(exc_type, exc, tb):
+    """记录 pythonw 看不到的异常，并给用户一个可见提示。"""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"\n[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}]\n")
+            traceback.print_exception(exc_type, exc, tb, file=f)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            f"直播工具箱启动或运行失败：\n{exc}\n\n详细信息：{LOG_PATH}",
+            "直播工具箱错误", 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+sys.excepthook = _report_exception
+
+sys.path.insert(0, HERE)          # 使 headcam / teleprompter 可作为包导入
+
+from PySide6.QtGui import QAction  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QMenu, QStyle,
+                               QSystemTrayIcon)  # noqa: E402
+
+import headcam.headcam as cam_mod        # noqa: E402
+import teleprompter.teleprompter as tp_mod  # noqa: E402
+import keyshow.keyshow as ks_mod         # noqa: E402
+
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                    ctypes.c_wchar_p]
+_kernel32.CreateMutexW.restype = ctypes.c_void_p
+_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.CloseHandle.restype = ctypes.c_int
+_ERROR_ALREADY_EXISTS = 183
+_LAUNCHER_MUTEX = "Local\\Shexiangtou_LiveToolbox_Singleton_v1"
+
+
+def _acquire_singleton():
+    """返回启动器互斥锁；已有实例时返回 None。"""
+    handle = _kernel32.CreateMutexW(None, False, _LAUNCHER_MUTEX)
+    if handle and ctypes.get_last_error() != _ERROR_ALREADY_EXISTS:
+        return handle
+    if handle:
+        _kernel32.CloseHandle(handle)
+    return None
+
+
+class ToolController:
+    """统一管理三个工具和常驻主托盘。"""
+
+    def __init__(self, demo=False, camera_index=None):
+        self.demo = bool(demo)
+        self.camera_index = camera_index
+        self.cam = None
+        self.tp = None
+        self.keyshow = None
+        self._quitting = False
+        self._build_tray()
+
+    # ---------------- 工具箱主托盘 ----------------
+    def _build_tray(self):
+        icon = QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        self.tray = QSystemTrayIcon(icon)
+        self.tray.setToolTip("直播工具箱")
+        menu = QMenu()
+        self.act_cam = QAction("圆形摄像头", menu)
+        self.act_cam.setCheckable(True)
+        self.act_cam.triggered.connect(self.toggle_cam)
+        menu.addAction(self.act_cam)
+        self.act_tp = QAction("口播提词器", menu)
+        self.act_tp.setCheckable(True)
+        self.act_tp.triggered.connect(self.toggle_tp)
+        menu.addAction(self.act_tp)
+        self.act_keyshow = QAction("按键显示", menu)
+        self.act_keyshow.setCheckable(True)
+        self.act_keyshow.triggered.connect(self.toggle_keyshow)
+        menu.addAction(self.act_keyshow)
+
+        self.keyshow_menu = menu.addMenu("按键显示设置")
+        self.act_keyshow_paused = QAction("暂停显示", self.keyshow_menu)
+        self.act_keyshow_paused.setCheckable(True)
+        self.act_keyshow_paused.triggered.connect(self._set_keyshow_paused)
+        self.keyshow_menu.addAction(self.act_keyshow_paused)
+        self.act_keyshow_locked = QAction("锁定显示位置", self.keyshow_menu)
+        self.act_keyshow_locked.setCheckable(True)
+        self.act_keyshow_locked.triggered.connect(self._set_keyshow_locked)
+        self.keyshow_menu.addAction(self.act_keyshow_locked)
+        hold_menu = self.keyshow_menu.addMenu("显示时长")
+        self._hold_actions = []
+        for ms in (2000, 3000, 5000, 10000):
+            action = QAction(f"{ms // 1000} 秒", hold_menu)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, value=ms: self._set_keyshow_hold_ms(value))
+            hold_menu.addAction(action)
+            self._hold_actions.append((ms, action))
+        menu.addSeparator()
+        act_quit = QAction("退出全部", menu)
+        act_quit.triggered.connect(self.quit_all)
+        menu.addAction(act_quit)
+        menu.aboutToShow.connect(self._sync_tray_actions)
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+        # 保留菜单对象的 Python 引用，避免被提前回收。
+        self._tray_menu = menu
+
+    def _sync_tray_actions(self):
+        self.act_cam.setChecked(self.cam is not None and self.cam.isVisible())
+        self.act_tp.setChecked(self.tp is not None and self.tp.isVisible())
+        self.act_keyshow.setChecked(self.keyshow is not None)
+        available = self.keyshow is not None
+        self.keyshow_menu.setEnabled(available)
+        if available:
+            self.act_keyshow_paused.setChecked(not self.keyshow._enabled)
+            self.act_keyshow_locked.setChecked(self.keyshow.overlay.is_locked())
+            hold_ms = self.keyshow.overlay.hold_ms()
+            for ms, action in self._hold_actions:
+                action.setChecked(ms == hold_ms)
+
+    # ---------------- 摄像头窗口 ----------------
+    def open_cam(self):
+        if self.cam is not None and self.cam.isVisible():
+            return
+        cfg = cam_mod.load_config()
+        if self.camera_index is not None:
+            cfg["camera_index"] = self.camera_index
+        self.cam = cam_mod.CircleWindow(cfg, demo=self.demo)
+        self.cam.tools = self
+        self._sync_tray_actions()
+
+    def close_cam(self):
+        if self.cam is not None:
+            self.cam.close()
+        self._sync_tray_actions()
+
+    def toggle_cam(self, _checked=False):
+        if self.cam is not None and self.cam.isVisible():
+            self.cam.close()
+        else:
+            self.open_cam()
+        self._sync_tray_actions()
+
+    # ---------------- 提词器窗口 ----------------
+    def open_tp(self):
+        if self.tp is not None and self.tp.isVisible():
+            return
+        self.tp = tp_mod.TeleprompterWindow(tp_mod.load_config())
+        self.tp.tools = self
+        self._sync_tray_actions()
+
+    def close_tp(self):
+        if self.tp is not None:
+            self.tp.close()
+        self._sync_tray_actions()
+
+    def toggle_tp(self, _checked=False):
+        if self.tp is not None and self.tp.isVisible():
+            self.tp.close()
+        else:
+            self.open_tp()
+        self._sync_tray_actions()
+
+    # ---------------- 按键显示 ----------------
+    def open_keyshow(self):
+        if self.keyshow is not None:
+            return
+        # 合并模式只使用工具箱主托盘；KeyShow 单独运行时仍显示自己的 K 图标。
+        m = ks_mod.KeyShowManager(demo=self.demo, show_tray=False)
+        if not getattr(m, "_ok", False):
+            # 已有按键显示实例在运行（如单独启动过 keyshow）→ 不重复启动
+            return
+        self.keyshow = m
+        # 合并模式下：托盘“退出”/Ctrl+Alt+Q 只关闭按键显示，不影响其它窗口
+        self.keyshow.quit_requested.connect(self.close_keyshow)
+        self._sync_tray_actions()
+
+    def close_keyshow(self):
+        if self.keyshow is not None:
+            self.keyshow.shutdown()
+            self.keyshow = None
+        self._sync_tray_actions()
+
+    def toggle_keyshow(self, _checked=False):
+        if self.keyshow is not None:
+            self.close_keyshow()
+        else:
+            self.open_keyshow()
+        self._sync_tray_actions()
+
+    def _set_keyshow_paused(self, paused):
+        if self.keyshow is not None and paused == self.keyshow._enabled:
+            self.keyshow.toggle_enabled()
+        self._sync_tray_actions()
+
+    def _set_keyshow_locked(self, locked):
+        if self.keyshow is not None:
+            self.keyshow.overlay.set_locked(locked)
+            self.keyshow._save_config()
+        self._sync_tray_actions()
+
+    def _set_keyshow_hold_ms(self, ms):
+        if self.keyshow is not None:
+            self.keyshow.overlay.set_hold_ms(ms)
+            self.keyshow._save_config()
+        self._sync_tray_actions()
+
+    # ---------------- 全部退出 ----------------
+    def quit_all(self, _checked=False):
+        if self._quitting:
+            return
+        self._quitting = True
+        self.close_keyshow()
+        if self.cam is not None:
+            self.cam.close()
+        if self.tp is not None:
+            self.tp.close()
+        self.tray.hide()
+        QApplication.instance().quit()
+
+
+def main():
+    mutex = _acquire_singleton()
+    if mutex is None:
+        ctypes.windll.user32.MessageBoxW(
+            None, "直播工具箱已经在运行，请查看任务栏托盘。",
+            "直播工具箱", 0x40)
+        return 0
+    args = [a for a in sys.argv[1:]]
+    demo = "--demo" in args
+    camera_index = None
+    for i, a in enumerate(args):
+        if a == "--camera" and i + 1 < len(args):
+            try:
+                camera_index = int(args[i + 1])
+            except ValueError:
+                pass
+    if "--reset" in args:
+        config_paths = (
+            cam_mod.CONFIG_PATH,
+            tp_mod.CONFIG_PATH,
+            ks_mod.CONFIG_PATH,
+        )
+        for path in config_paths:
+            if os.path.exists(path):
+                os.remove(path)
+        print("[直播工具箱] 配置已重置")
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("直播工具箱")
+    app.setQuitOnLastWindowClosed(False)
+    ctrl = ToolController(demo=demo, camera_index=camera_index)
+    ctrl.open_cam()
+    ctrl.open_tp()
+    ctrl.open_keyshow()
+    try:
+        return app.exec()
+    finally:
+        ctrl.quit_all()
+        _kernel32.CloseHandle(mutex)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001
+        _report_exception(*sys.exc_info())
+        sys.exit(1)
