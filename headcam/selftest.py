@@ -215,7 +215,7 @@ def test_default_position():
 def test_bgseg():
     print("[9] 虚拟背景（MODNet 抠像 + 时间平滑 + 合成）")
     from bgseg import (BgSegmenter, composite, cover_resize, load_image,
-                       make_bg, model_path)
+                       make_bg, model_path, solidify_alpha)
     path = model_path(HERE)
     check("抠像模型文件存在", os.path.exists(path))
     seg = BgSegmenter(path, input_size=256)
@@ -267,6 +267,13 @@ def test_bgseg():
     check("内置背景图存在", all(
         os.path.exists(os.path.join(HERE, "backgrounds", f))
         for _, f in (("书房背景", "study.png"), ("客厅背景", "living.png"))))
+    # 防半透明：遮罩内部孔洞（异常光照下模型低值）要填实
+    hole = np.zeros((64, 64), np.float32)
+    hole[16:48, 16:48] = 0.95
+    hole[24:40, 24:40] = 0.10          # 人像内部的低值空洞
+    fixed = solidify_alpha(hole)
+    check("遮罩内部孔洞被填实", float(fixed[32, 32]) > 0.9)
+    check("遮罩外部保持透明", float(fixed[2, 2]) == 0.0)
 
 
 def test_bg_menu():

@@ -27,11 +27,13 @@ def model_path(headcam_dir):
 class BgSegmenter:
     """人像抠像器。懒加载模型；不可用时 available() 为 False 并给出原因。"""
 
-    def __init__(self, path, input_size=384, threads=0, ema=0.65):
+    def __init__(self, path, input_size=384, threads=0, ema=0.65,
+                 solidify=True):
         self.path = path
         self.input_size = max(128, min(1024, int(input_size)))
         self.threads = max(0, int(threads))
         self.ema = max(0.0, min(0.95, float(ema)))
+        self.solidify = bool(solidify)   # 防半透明：填实遮罩内部孔洞
         self.error = ""
         self._sess = None
         self._input_name = None
@@ -93,6 +95,8 @@ class BgSegmenter:
             return None
         a = np.asarray(out).reshape(n, n).astype(np.float32)
         np.clip(a, 0.0, 1.0, out=a)
+        if self.solidify:
+            a = solidify_alpha(a)
         if self._alpha is None or self._alpha.shape != a.shape:
             self._alpha = a.copy()
         else:
@@ -106,6 +110,36 @@ class BgSegmenter:
             return None
         return np.clip(cv2.resize(self._alpha, (w, h),
                                   interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+
+
+def solidify_alpha(a, th=0.25, close_frac=0.06):
+    """填洞：把人像内部的“半透明空洞”填实，避免背景从人脸透出来。
+
+    光照异常（如红光、偏暗）时抠像模型可能在人脸内部输出低值，
+    导致人像半透明、背景透出。做法：低于阈值算背景 → 闭运算补小缺口 →
+    把被人像包围的封闭孔洞填满 → 用软边（高斯）融合回原遮罩，
+    保证内部不透明、边缘仍是柔和过渡。a 为 float32 (N,N) 0~1。
+    """
+    if a is None or cv2 is None:
+        return a
+    n = a.shape[0]
+    bin_ = (a >= th).astype(np.uint8)
+    k = max(3, int(round(n * close_frac)))
+    if k % 2 == 0:
+        k += 1
+    bin_ = cv2.morphologyEx(bin_, cv2.MORPH_CLOSE,
+                            np.ones((k, k), np.uint8))
+    # 从图像边界洪泛标记“外部”，剩下的反值区域就是被人像包围的孔洞
+    inv = (1 - bin_).astype(np.uint8)
+    flood = inv.copy()
+    h, w = inv.shape
+    mask = np.zeros((h + 2, w + 2), np.uint8)
+    cv2.floodFill(flood, mask, (0, 0), 2)
+    holes = (flood == 1).astype(np.uint8)
+    bin_ = np.maximum(bin_, holes)
+    soft = cv2.GaussianBlur(bin_.astype(np.float32), (0, 0),
+                            sigmaX=max(1.0, n * 0.004))
+    return np.clip(np.maximum(a, soft), 0.0, 1.0)
 
 
 def load_image(path):

@@ -86,6 +86,7 @@ DEFAULT_CONFIG = {
     "bg_color": [46, 49, 56],   # 纯色背景 RGB
     "bg_input_size": 384, # 抠像模型输入分辨率：256/384/512，越低越快
     "bg_ema": 0.65,       # 遮罩时间平滑系数：越大越稳（0~0.95）
+    "bg_solidify": True,  # 防半透明：填实遮罩内部孔洞（异常光照下背景不透出）
     "bg_blur_strength": 1.0,    # 背景虚化强度
     "bg_feather": 2.5,    # 抠像边缘羽化
 }
@@ -408,6 +409,14 @@ class CameraThread(QThread):
             self._bg = None
             self._bg_alpha = None
 
+    def set_bg_solidify(self, on):
+        """防半透明开关：填实遮罩内部孔洞。"""
+        self.cfg["bg_solidify"] = bool(on)
+        with self._bg_lock:
+            seg = self._bg
+        if seg is not None:
+            seg.solidify = bool(on)
+
     def _ensure_bg(self):
         """懒加载抠像器并启动后台推理线程（只启动一次）。"""
         if _bgseg_mod is None:
@@ -416,7 +425,8 @@ class CameraThread(QThread):
             if self._bg is None:
                 self._bg = _bgseg_mod.BgSegmenter(
                     _bgseg_mod.model_path(HERE),
-                    input_size=int(self.cfg.get("bg_input_size", 384)))
+                    input_size=int(self.cfg.get("bg_input_size", 384)),
+                    solidify=bool(self.cfg.get("bg_solidify", True)))
             need_thread = (self._bg_thread is None
                            or not self._bg_thread.is_alive())
         if need_thread:
@@ -785,6 +795,11 @@ class CircleWindow(QWidget):
         self._worker.set_bg_input_size(n)
         save_config(self.cfg)
 
+    def _set_bg_solidify(self, on):
+        """防半透明：填实遮罩内部孔洞（异常光照下背景不透出）。"""
+        self._worker.set_bg_solidify(bool(on))
+        save_config(self.cfg)
+
     def _choose_bg_image(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择背景图片", "",
@@ -1009,6 +1024,10 @@ class CircleWindow(QWidget):
             act.setChecked(bg_mode == "image" and cur_bg_path == bpath)
             act.triggered.connect(
                 lambda _=False, bp=bpath: self.set_bg_mode("image", image=bp))
+        act_bg_solid = bg_menu.addAction("防止半透明穿帮（推荐开）")
+        act_bg_solid.setCheckable(True)
+        act_bg_solid.setChecked(bool(self.cfg.get("bg_solidify", True)))
+        act_bg_solid.toggled.connect(self._set_bg_solidify)
         color_menu = bg_menu.addMenu("纯色背景")
         cur_rgb = tuple(self.cfg.get("bg_color", [46, 49, 56]))
         for label, rgb in self.BG_COLOR_PRESETS:
