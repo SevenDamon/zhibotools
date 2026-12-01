@@ -41,6 +41,7 @@ def main():
         "--collect-all", "onnxruntime",
         "--add-data", os.path.join(ROOT, "assets") + ";assets",
         "--add-data", os.path.join(ROOT, "headcam", "models") + ";headcam/models",
+        "--add-data", os.path.join(ROOT, "headcam", "backgrounds") + ";headcam/backgrounds",
         "--add-data", os.path.join(
             ROOT, "headcam", "face_detection_yunet_2023mar.onnx") + ";headcam",
         os.path.join(ROOT, "launcher.py"),

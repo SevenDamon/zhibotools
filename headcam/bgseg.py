@@ -108,6 +108,20 @@ class BgSegmenter:
                                   interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
 
 
+def load_image(path):
+    """读取图片（支持中文/Unicode 路径）。
+
+    Windows 下 cv2.imread 使用 ANSI 路径，遇到中文路径会静默失败，
+    因此改用 numpy 读字节 + cv2.imdecode。失败返回 None。"""
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+        if data.size == 0:
+            return None
+        return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def cover_resize(img, w, h):
     """把背景图按“铺满”缩放到 w×h（居中裁剪），返回 BGR 图。"""
     ih, iw = img.shape[:2]

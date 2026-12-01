@@ -214,8 +214,8 @@ def test_default_position():
 
 def test_bgseg():
     print("[9] 虚拟背景（MODNet 抠像 + 时间平滑 + 合成）")
-    from bgseg import (BgSegmenter, composite, cover_resize, make_bg,
-                       model_path)
+    from bgseg import (BgSegmenter, composite, cover_resize, load_image,
+                       make_bg, model_path)
     path = model_path(HERE)
     check("抠像模型文件存在", os.path.exists(path))
     seg = BgSegmenter(path, input_size=256)
@@ -254,6 +254,19 @@ def test_bgseg():
     img[:] = (0, 128, 255)
     cov = cover_resize(img, 64, 64)
     check("图片铺满缩放尺寸正确", cov.shape == (64, 64, 3))
+    # 中文路径读图（Windows 下 cv2.imread 会失败，必须 imdecode）
+    import tempfile
+    cn_dir = tempfile.mkdtemp(prefix="测试背景_")
+    cn_path = os.path.join(cn_dir, "背景图.jpg")
+    ok, enc = cv2.imencode(".jpg", img)
+    if ok:
+        enc.tofile(cn_path)
+        loaded = load_image(cn_path)
+        check("中文路径图片可读取", loaded is not None
+              and loaded.shape[2] == 3)
+    check("内置背景图存在", all(
+        os.path.exists(os.path.join(HERE, "backgrounds", f))
+        for _, f in (("书房背景", "study.png"), ("客厅背景", "living.png"))))
 
 
 def test_bg_menu():

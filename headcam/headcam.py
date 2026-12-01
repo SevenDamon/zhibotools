@@ -453,7 +453,8 @@ class CameraThread(QThread):
         if not path or not os.path.exists(path):
             return None
         if path != self._bg_img_path or self._bg_img is None:
-            self._bg_img = cv2.imread(path)
+            # 支持中文路径：cv2.imread 在 Windows 下读不了中文路径
+            self._bg_img = _bgseg_mod.load_image(path)
             self._bg_img_path = path
         return self._bg_img
 
@@ -760,6 +761,14 @@ class CircleWindow(QWidget):
         ("绿色", (40, 160, 70)),
         ("白色", (250, 250, 250)),
     )
+    # 内置背景图（随程序打包，AI 生成，见 backgrounds/NOTICE）
+    BG_BUILTIN = (
+        ("书房背景", "study.png"),
+        ("客厅背景", "living.png"),
+    )
+
+    def _builtin_bg_path(self, name):
+        return os.path.join(HERE, "backgrounds", name)
 
     def set_bg_mode(self, mode, image=None, color=None):
         """切换虚拟背景：off / blur / image / solid。"""
@@ -991,6 +1000,15 @@ class CircleWindow(QWidget):
         act_bg_img.setCheckable(True)
         act_bg_img.setChecked(bg_mode == "image")
         act_bg_img.triggered.connect(self._choose_bg_image)
+        builtin_menu = bg_menu.addMenu("内置背景")
+        cur_bg_path = str(self.cfg.get("bg_image", "") or "")
+        for label, filename in self.BG_BUILTIN:
+            bpath = self._builtin_bg_path(filename)
+            act = builtin_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(bg_mode == "image" and cur_bg_path == bpath)
+            act.triggered.connect(
+                lambda _=False, bp=bpath: self.set_bg_mode("image", image=bp))
         color_menu = bg_menu.addMenu("纯色背景")
         cur_rgb = tuple(self.cfg.get("bg_color", [46, 49, 56]))
         for label, rgb in self.BG_COLOR_PRESETS:
