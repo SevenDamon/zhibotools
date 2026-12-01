@@ -52,7 +52,8 @@ run_all.bat --no-cam --no-keyshow   rem 只开部分组件（排查显示问题�
 launcher.py             合并启动器、单实例和主托盘
 run_all.bat             源码合并启动入口
 build_test_exe.bat      单文件 EXE 构建入口
-headcam/                圆形摄像头及共用 Python 依赖
+tools/                  构建脚本（build_exe.py）
+headcam/                圆形摄像头及共用 Python 依赖（含虚拟背景）
 teleprompter/           提词器
 keyshow/                按键显示
 dist/                   可交付测试版 EXE
