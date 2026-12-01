@@ -18,6 +18,9 @@
     python launcher.py --developer-demo  # 仅源码调试：模拟摄像头/按键
     python launcher.py --camera 1  # 指定摄像头编号
     python launcher.py --reset     # 重置配置
+    python launcher.py --safe      # 兼容模式：关闭高 DPI 缩放/硬件渲染，
+                                   # 并生成 运行环境.txt（排查花屏用）
+    python launcher.py --no-cam --no-keyshow  # 只开部分组件（排查用）
 """
 import os
 import sys
@@ -210,6 +213,9 @@ class ToolController:
         self.act_keyshow_paused.setCheckable(True)
         self.act_keyshow_paused.triggered.connect(self._set_keyshow_paused)
         self.keyshow_menu.addAction(self.act_keyshow_paused)
+        act_keyshow_reset = QAction("重置按键状态", self.keyshow_menu)
+        act_keyshow_reset.triggered.connect(self._reset_keyshow_mods)
+        self.keyshow_menu.addAction(act_keyshow_reset)
         self.act_keyshow_locked = QAction("锁定显示位置", self.keyshow_menu)
         self.act_keyshow_locked.setCheckable(True)
         self.act_keyshow_locked.triggered.connect(self._set_keyshow_locked)
@@ -340,6 +346,11 @@ class ToolController:
             self.keyshow.toggle_enabled()
         self._sync_tray_actions()
 
+    def _reset_keyshow_mods(self):
+        if self.keyshow is not None:
+            self.keyshow.reset_mods()
+        self._sync_tray_actions()
+
     def _set_keyshow_locked(self, locked):
         if self.keyshow is not None:
             self.keyshow.overlay.set_locked(locked)
@@ -366,6 +377,34 @@ class ToolController:
         QApplication.instance().quit()
 
 
+def _write_env_log(app):
+    """把运行环境写到 EXE（或源码）同目录，便于远程排查花屏等问题。"""
+    try:
+        import platform
+        from PySide6.QtGui import QGuiApplication
+        scr = QGuiApplication.primaryScreen()
+        lines = [
+            f"时间: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"Windows: {platform.system()} {platform.release()} {platform.version()}",
+            f"Python: {sys.version.split()[0]} frozen={getattr(sys, 'frozen', False)}",
+            f"argv: {sys.argv}",
+            f"Qt 平台: {QGuiApplication.platformName()}",
+            f"屏幕: {scr.geometry().width()}x{scr.geometry().height()}"
+            f" 可用区: {scr.availableGeometry().width()}x{scr.availableGeometry().height()}"
+            f" 逻辑: {scr.size().width()}x{scr.size().height()}"
+            f" dpr={scr.devicePixelRatio()}",
+            "Qt 环境变量:",
+        ]
+        for key in sorted(os.environ):
+            if key.startswith("QT_"):
+                lines.append(f"  {key}={os.environ[key]}")
+        with open(os.path.join(WRITE_DIR, "运行环境.txt"), "w",
+                  encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     mutex = _acquire_singleton()
     if mutex is None:
@@ -374,6 +413,18 @@ def main():
             "直播工具箱", 0x40)
         return 0
     args = [a for a in sys.argv[1:]]
+    # 兼容模式：关闭高 DPI 缩放和硬件渲染，用于排查花屏/显示异常。
+    safe = "--safe" in args
+    if safe:
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
+        os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "0")
+        os.environ.setdefault("QT_SCALE_FACTOR", "1")
+        os.environ.setdefault("QT_OPENGL", "software")
+        os.environ.setdefault("QT_QUICK_BACKEND", "software")
+    diag = safe or "--diag" in args
+    no_cam = "--no-cam" in args
+    no_tp = "--no-tp" in args
+    no_keyshow = "--no-keyshow" in args
     # 演示序列只供源码开发调试。普通的 --demo 参数不再生效，发布版
     # 也永远不会循环显示 Ctrl/C/Tab/Win+D 等模拟按键。
     demo = ("--developer-demo" in args
@@ -399,10 +450,15 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("直播工具箱")
     app.setQuitOnLastWindowClosed(False)
+    if diag:
+        _write_env_log(app)
     ctrl = ToolController(demo=demo, camera_index=camera_index)
-    ctrl.open_cam()
-    ctrl.open_tp()
-    ctrl.open_keyshow()
+    if not no_cam:
+        ctrl.open_cam()
+    if not no_tp:
+        ctrl.open_tp()
+    if not no_keyshow:
+        ctrl.open_keyshow()
     try:
         return app.exec()
     finally:

@@ -22,13 +22,23 @@ Windows 桌面直播辅助工具箱，把三个组件统一在一个进程和一
 ```bat
 headcam\install.bat       rem 首次安装依赖
 run_all.bat               rem 启动三个组件
-run_all.bat --demo        rem 无摄像头演示
 run_all.bat --camera 1    rem 指定摄像头编号
 run_all.bat --reset       rem 重置三个组件的配置
+run_all.bat --safe        rem 兼容模式：关闭高 DPI 缩放/硬件渲染，生成 运行环境.txt
+run_all.bat --no-cam --no-keyshow   rem 只开部分组件（排查显示问题用）
 ```
 
 三个子目录中的 `run.bat` 仍可单独运行对应工具。KeyShow 单独运行时显示自己的
 “K”托盘图标；通过 `run_all.bat` 或 EXE 合并运行时不会创建第二个托盘图标。
+
+### 显示异常（花屏/闪烁）排查
+
+如果在个别电脑上出现花屏、窗口渲染异常，按顺序尝试：
+
+1. 用兼容模式启动：`run_all.bat --safe`（或 EXE 参数 `--safe`），会生成
+   `运行环境.txt`，记录系统版本、分辨率、缩放比例和 Qt 环境变量，请把该文件发回。
+2. 逐个关闭组件排查：`--no-cam`、`--no-tp`、`--no-keyshow`，确定是哪个组件触发。
+3. 更新显卡驱动；关闭系统 HDR；把显示缩放调到 100% 再试。
 
 ## 构建测试版
 

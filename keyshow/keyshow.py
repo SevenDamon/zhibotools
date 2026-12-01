@@ -438,7 +438,6 @@ class KeyShowManager(QObject):
         self._demo = demo
         self._show_tray = bool(show_tray)
         self._enabled = True
-        self._sync_async = True      # 以 GetAsyncKeyState 真实键态同步修饰键（测试可关闭）
         self._mods = set()
         self._last_key = None
         self._combo = False
@@ -510,6 +509,8 @@ class KeyShowManager(QObject):
         act_lock.toggled.connect(self._set_locked)
         act_toggle = menu.addAction("暂停显示" if self._enabled else "恢复显示")
         act_toggle.triggered.connect(self.toggle_enabled)
+        act_reset = menu.addAction("重置按键状态")
+        act_reset.triggered.connect(self.reset_mods)
         hold_menu = menu.addMenu(f"显示时长（当前 {int(self.overlay.hold_ms() / 1000)} 秒）")
         for ms in (2000, 3000, 5000, 10000):
             act = hold_menu.addAction(f"{ms // 1000} 秒")
@@ -533,6 +534,8 @@ class KeyShowManager(QObject):
         menu = QMenu()
         self.act_toggle = menu.addAction("暂停显示")
         self.act_toggle.triggered.connect(self.toggle_enabled)
+        act_reset = menu.addAction("重置按键状态")
+        act_reset.triggered.connect(self.reset_mods)
         self.act_lock = menu.addAction("锁定位置")
         self.act_lock.setCheckable(True)
         self.act_lock.setChecked(self.overlay.is_locked())
@@ -574,18 +577,18 @@ class KeyShowManager(QObject):
         if self.act_toggle is not None:
             self.act_toggle.setText("恢复显示" if not self._enabled else "暂停显示")
         if not self._enabled:
-            self._mods.clear()
-            self._last_key = None
-            self._combo = False
-            self.overlay.hide()
+            self.reset_mods()
         return self._enabled
+
+    def reset_mods(self):
+        """清除卡住的修饰键状态并隐藏显示框（手动自救按钮）。"""
+        self._mods.clear()
+        self._last_key = None
+        self._combo = False
+        self.overlay.hide()
 
     # ---------------- 事件处理 ----------------
     def _poll_queue(self):
-        # 周期同步真实按键状态（AsyncKeyState）：即使钩子事件的键码/扫描码
-        # 都无法识别 Alt，只要系统键态里有 Alt 就能显示出来
-        if self._sync_async:
-            self._sync_mods_from_async()
         try:
             while True:
                 vk, down, injected, scan, ext, altdown = self._queue.get_nowait()
@@ -593,45 +596,10 @@ class KeyShowManager(QObject):
         except queue.Empty:
             pass
 
-    def _sync_mods_from_async(self):
-        """以真实按键状态补充修饰键（只增不删）：
-        Ctrl+Alt 时 Windows 的键态里没有 Alt，若用键态“同步删除”会把
-        刚识别的 Alt 抹掉，导致组合键间歇性丢失。删除只依赖松开事件。"""
-        grown = self._mods_from_async() - self._mods
-        if grown:
-            self._mods |= grown
-            self._last_key = None      # 检测到新修饰键 → 新组合开始
-            self._combo = False
-            self._update_display()
-
-    def _mods_from_async(self):
-        """用 GetAsyncKeyState 读取真实按键状态（物理键为准，免疫左右键/AltGr
-        等键码差异——例如 Ctrl 按住时左 Alt 会被 Windows 上报成 0xFC）。"""
-        m = set()
-        if (_user32.GetAsyncKeyState(0x11) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA2) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA3) & _ASYNC_DOWN):
-            m.add(0x11)
-        if (_user32.GetAsyncKeyState(0x10) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA0) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA1) & _ASYNC_DOWN):
-            m.add(0x10)
-        if (_user32.GetAsyncKeyState(0x12) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA4) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xA5) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0xFC) & _ASYNC_DOWN):
-            m.add(0x12)
-        if (_user32.GetAsyncKeyState(0x5B) & _ASYNC_DOWN
-                or _user32.GetAsyncKeyState(0x5C) & _ASYNC_DOWN):
-            m.add(0x5B)
-        return m
-
     def _on_key(self, vk, down, injected=False, scan=0, extended=False,
                 altdown=False):
         if not self._enabled:
             return
-        if self._sync_async:
-            self._sync_mods_from_async()
         # 先解析修饰键，再决定是否过滤注入事件。部分笔记本键盘/热键驱动
         # 会把特定的物理组合（已发现左 Ctrl + 左 Alt）重写成带
         # LLKHF_INJECTED 标志的 Alt 事件。过去在这里无条件 return，导致后面的
@@ -643,15 +611,10 @@ class KeyShowManager(QObject):
             # 键盘驱动，又不会让常见的自动粘贴凭空显示一个 Ctrl。
             if mod_vk is None or (down and not self._mods):
                 return
-        # 物理状态层：只要 Alt 物理上按着，其后事件都带 ALTDOWN 标志
-        alt_added = False
-        if altdown and 0x12 not in self._mods:
-            self._mods.add(0x12)
-            self._last_key = None
-            self._combo = False
-            self._update_display()
-            alt_added = True
         # 修饰键识别：键码 → 扫描码 → vk 反查扫描码，统一为基础键码
+        # 修饰键状态只由“按下/松开事件”维护，不再用 GetAsyncKeyState 或
+        # ALTDOWN 标志补写状态。后者在 OEM 键盘驱动下会留下脏状态，
+        # 导致 Ctrl/Alt 常驻显示（Win11 联想实机已复现）。
         # Ctrl+Alt+Q 退出（按名称匹配）
         if (down and vk == ord("Q")
                 and {key_name(m) for m in self._mods} == {"Ctrl", "Alt"}):
@@ -670,10 +633,8 @@ class KeyShowManager(QObject):
             return
         name = key_name(vk)
         if name is None:
-            # 未识别按键：若正按着修饰键，也按组合键显示（兜底，不静默丢弃）。
-            # 但若 Alt 正是由本事件的 ALTDOWN 标志刚识别出来的，则本事件
-            # 很可能就是 Alt 本身，不额外显示 “?”
-            if self._mods and not alt_added:
+            # 未识别按键：若正按着修饰键，也按组合键显示（兜底，不静默丢弃）
+            if self._mods:
                 name = "?"
             else:
                 return                     # 普通未知键：过滤

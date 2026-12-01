@@ -64,7 +64,6 @@ def test_logic():
     mgr = KeyShowManager(demo=False)
     mgr._poll.stop()          # 关掉真实钩子轮询，只测逻辑
     mgr._hook.stop()
-    mgr._sync_async = False   # 关闭真实键态同步，纯逻辑测试
     ov = mgr.overlay
 
     def shown():
@@ -313,7 +312,7 @@ def test_hook():
 
 
 def test_scan_mods():
-    print("[6] 扫描码/ALTDOWN 识别修饰键（Ctrl+Alt 怪键码兜底）")
+    print("[6] 扫描码识别修饰键 + 状态不常驻（Ctrl/Alt 卡住回归）")
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     from keyshow import KeyShowManager
@@ -321,7 +320,6 @@ def test_scan_mods():
     mgr = KeyShowManager(demo=False)
     mgr._poll.stop()
     mgr._hook.stop()
-    mgr._sync_async = False
     ov = mgr.overlay
     # 1) 未知 vkCode + Alt 扫描码(0x38) → 识别为 Alt
     mgr._on_key(0x11, True)
@@ -329,21 +327,36 @@ def test_scan_mods():
     check("扫描码识别为 Alt", ov._keys == ["Ctrl", "Alt"])
     mgr._on_key(0xFFFF, False, scan=0x38)
     mgr._on_key(0x11, False)
-    # 2) 完全无法识别的 Alt 事件（无键码/无扫描码），但 ALTDOWN 标志存在
-    mgr._on_key(0xA2, True)                       # Ctrl（左）
-    mgr._on_key(0xFFFF, True, scan=0, altdown=True)   # 未知键 + Alt 被按着
-    check("ALTDOWN 标志识别 Alt", ov._keys == ["Ctrl", "Alt"])
-    # 3) 修饰键统一为基础键码（避免集合重复干扰增长检测）
+    check("松开后状态清空", mgr._mods == set())
+    # 2) 修饰键统一为基础键码（避免集合重复）
+    mgr._on_key(0xA2, True)
+    mgr._on_key(0xFC, True)
     check("修饰键归一化", mgr._mods == {0x11, 0x12})
-    # 松开 Alt（键盘物理松开会来松开事件）
-    mgr._on_key(0x12, False)
+    mgr._on_key(0xFC, False)
     mgr._on_key(0xA2, False)
-    # 4) 未知键在组合键时兜底显示（不静默丢弃）
+    # 3) 未知键在组合键时兜底显示（不静默丢弃）
     mgr._on_key(0x11, True)
-    mgr._on_key(0xFFFF, True, scan=0)             # 未知键 + Ctrl 按着
+    mgr._on_key(0xFFFF, True, scan=0)
     check("未知键组合兜底显示", ov._keys == ["Ctrl", "?"])
     mgr._on_key(0xFFFF, False, scan=0)
     mgr._on_key(0x11, False)
+    # 4) 回归：ALTDOWN 标志不能把 Alt 写进持久状态（Win11 联想实机
+    #    出现过 Alt 一直常驻，根因是异步键态/ALTDOWN 补写修饰键状态）
+    mgr._on_key(0xFFFF, True, scan=0, altdown=True)
+    check("ALTDOWN 不产生常驻 Alt", mgr._mods == set())
+    mgr._on_key(0xFFFF, False, scan=0)
+    mgr._on_key(0x11, True)                       # 普通 Ctrl+C 组合
+    mgr._on_key(0x43, True)
+    mgr._on_key(0x43, False)
+    mgr._on_key(0x11, False)
+    check("组合键松开后状态清空", mgr._mods == set())
+    # 5) 手动重置按钮
+    mgr._on_key(0xA2, True)
+    mgr._on_key(0xFC, True)
+    mgr.reset_mods()
+    check("重置按键状态清空修饰键", mgr._mods == set() and not ov.isVisible())
+    mgr._on_key(0xA2, False)
+    mgr._on_key(0xFC, False)
     mgr.shutdown()
 
 
