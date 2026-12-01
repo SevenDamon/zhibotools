@@ -37,7 +37,10 @@ def main():
         "--noconfirm", "--clean", "--onefile", "--windowed",
         "--name", EXE_NAME,
         "--paths", PYLIBS,
+        # 虚拟背景人像抠像：onnxruntime + MODNet 模型
+        "--collect-all", "onnxruntime",
         "--add-data", os.path.join(ROOT, "assets") + ";assets",
+        "--add-data", os.path.join(ROOT, "headcam", "models") + ";headcam/models",
         "--add-data", os.path.join(
             ROOT, "headcam", "face_detection_yunet_2023mar.onnx") + ";headcam",
         os.path.join(ROOT, "launcher.py"),

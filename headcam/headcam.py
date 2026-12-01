@@ -34,9 +34,19 @@ try:
     from PySide6.QtCore import Qt, QThread, QTimer, Signal
     from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QImage,
                                QPainter, QPen)
-    from PySide6.QtWidgets import QApplication, QMenu, QWidget
+    from PySide6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QMenu,
+                                   QWidget)
 except ImportError:  # pylint: disable=wrong-import-position
     QApplication = None
+
+# 虚拟背景：人像抠像模块（同目录 bgseg.py；EXE 中为同包模块）
+try:
+    from . import bgseg as _bgseg_mod
+except Exception:  # noqa: BLE001
+    try:
+        import bgseg as _bgseg_mod
+    except Exception:  # noqa: BLE001
+        _bgseg_mod = None
 
 APP_NAME = "HeadCam"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +67,7 @@ except Exception:  # noqa: BLE001
     _keyshow_mod = None
 
 DEFAULT_CONFIG = {
-    "cfg_version": 2,
+    "cfg_version": 3,
     "camera_index": 0,
     "size": 160,          # 默认画面大小（小圆窗，不挡视线）
     "x": None,
@@ -70,6 +80,14 @@ DEFAULT_CONFIG = {
     "expand": 1.7,        # 裁剪直径 = 人脸高 × expand（越大越“松”）
     "smooth": 0.3,        # 跟踪平滑系数 0~1（越大越跟手，越小越稳）
     "dead_zone": 4.0,     # 检测位移死区（像素）：小于该值不动，消除抖动
+    # 虚拟背景（人像抠像换背景）
+    "bg_mode": "off",     # off / blur（虚化）/ image（图片）/ solid（纯色）
+    "bg_image": "",       # 背景图片路径（mode=image 时使用）
+    "bg_color": [46, 49, 56],   # 纯色背景 RGB
+    "bg_input_size": 384, # 抠像模型输入分辨率：256/384/512，越低越快
+    "bg_ema": 0.65,       # 遮罩时间平滑系数：越大越稳（0~0.95）
+    "bg_blur_strength": 1.0,    # 背景虚化强度
+    "bg_feather": 2.5,    # 抠像边缘羽化
 }
 
 
@@ -300,6 +318,16 @@ class CameraThread(QThread):
         self._cap = None
         self._camera_index = int(config.get("camera_index", 0))
         self._demo_t0 = time.time()
+        # 虚拟背景：抠像器 + 后台推理线程（异步推理不阻塞画面帧率）
+        self._bg = None
+        self._bg_alpha = None      # 平滑后的 alpha（输入尺寸 N×N，float32）
+        self._bg_lock = threading.Lock()
+        self._bg_input = None      # 最新待抠像的裁切帧
+        self._bg_event = threading.Event()
+        self._bg_stop = threading.Event()
+        self._bg_thread = None
+        self._bg_img = None        # 背景图片缓存
+        self._bg_img_path = ""
 
     # ---- 供 GUI 线程调用的配置写入 ----
     def set_output_size(self, v):
@@ -320,6 +348,7 @@ class CameraThread(QThread):
 
     def stop(self):
         self._running = False
+        self._bg_stop.set()
 
     # ---- 自动捕捉 / 手动取景控制 ----
     def set_auto(self, on):
@@ -369,6 +398,90 @@ class CameraThread(QThread):
             dims = self._frame_dims
             max_s = min(dims) if dims else 2000.0
             m["s"] = max(96.0, min(m["s"] * factor, max_s))
+
+    # ---- 虚拟背景 ----
+    def set_bg_input_size(self, n):
+        """切换抠像分辨率（256/384/512）：重建抠像器，清空缓存。"""
+        n = max(128, min(1024, int(n)))
+        self.cfg["bg_input_size"] = n
+        with self._bg_lock:
+            self._bg = None
+            self._bg_alpha = None
+
+    def _ensure_bg(self):
+        """懒加载抠像器并启动后台推理线程（只启动一次）。"""
+        if _bgseg_mod is None:
+            return None
+        with self._bg_lock:
+            if self._bg is None:
+                self._bg = _bgseg_mod.BgSegmenter(
+                    _bgseg_mod.model_path(HERE),
+                    input_size=int(self.cfg.get("bg_input_size", 384)))
+            need_thread = (self._bg_thread is None
+                           or not self._bg_thread.is_alive())
+        if need_thread:
+            self._bg_thread = threading.Thread(target=self._bg_worker,
+                                               daemon=True)
+            self._bg_thread.start()
+        return self._bg
+
+    def _bg_worker(self):
+        """后台抠像线程：始终处理最新帧，推理慢了也不会拖慢画面。"""
+        while not self._bg_stop.is_set():
+            self._bg_event.wait(timeout=0.5)
+            if self._bg_stop.is_set():
+                break
+            with self._bg_lock:
+                crop = self._bg_input
+                self._bg_input = None
+                seg = self._bg
+            self._bg_event.clear()
+            if crop is None or seg is None:
+                continue
+            try:
+                if not seg.loaded:
+                    seg.available()     # 首次：加载模型（只会在后台线程发生）
+                alpha = seg.segment(crop)
+            except Exception:  # noqa: BLE001
+                alpha = None
+            if alpha is not None:
+                with self._bg_lock:
+                    self._bg_alpha = alpha
+
+    def _load_bg_image(self):
+        path = str(self.cfg.get("bg_image", "") or "")
+        if not path or not os.path.exists(path):
+            return None
+        if path != self._bg_img_path or self._bg_img is None:
+            self._bg_img = cv2.imread(path)
+            self._bg_img_path = path
+        return self._bg_img
+
+    def _apply_bg(self, crop):
+        """对裁剪画面套虚拟背景；未就绪时原样返回。"""
+        if _bgseg_mod is None or crop is None or crop.size == 0:
+            return crop
+        seg = self._ensure_bg()
+        if seg is None:
+            return crop
+        with self._bg_lock:
+            self._bg_input = crop.copy()
+            alpha = self._bg_alpha
+        self._bg_event.set()
+        # 模型首次加载/首帧推理还没完成时先显示原画面（不会阻塞画面）
+        if not seg.loaded or alpha is None:
+            return crop
+        mode = str(self.cfg.get("bg_mode", "off"))
+        img = self._load_bg_image() if mode == "image" else None
+        try:
+            return _bgseg_mod.composite(
+                crop, alpha, mode,
+                image=img,
+                color=tuple(self.cfg.get("bg_color", [46, 49, 56])),
+                blur_strength=float(self.cfg.get("bg_blur_strength", 1.0)),
+                feather=float(self.cfg.get("bg_feather", 2.5)))
+        except Exception:  # noqa: BLE001
+            return crop
 
     def _manual_crop(self, frame_shape):
         """手动模式取景：从上次取景继续，未初始化则从当前跟踪状态/画面中心起步。"""
@@ -504,6 +617,8 @@ class CameraThread(QThread):
         else:
             x0, y0, s = self._manual_crop(frame.shape)
         crop = frame[y0:y0 + s, x0:x0 + s]
+        if str(self.cfg.get("bg_mode", "off")) in ("blur", "image", "solid"):
+            crop = self._apply_bg(crop)
         try:
             bgra = make_circle_bgra(crop, size, sharpen=sharpen)
         except Exception:  # noqa: BLE001
@@ -636,6 +751,44 @@ class CircleWindow(QWidget):
         tr.smooth = p["smooth"]
         tr.dead_zone = p["dead_zone"]
         save_config(self.cfg)
+
+    # ---------------- 虚拟背景 ----------------
+    BG_COLOR_PRESETS = (
+        ("深灰", (46, 49, 56)),
+        ("浅灰", (235, 235, 235)),
+        ("蓝色", (40, 80, 160)),
+        ("绿色", (40, 160, 70)),
+        ("白色", (250, 250, 250)),
+    )
+
+    def set_bg_mode(self, mode, image=None, color=None):
+        """切换虚拟背景：off / blur / image / solid。"""
+        mode = mode if mode in ("off", "blur", "image", "solid") else "off"
+        self.cfg["bg_mode"] = mode
+        if image is not None:
+            self.cfg["bg_image"] = str(image)
+        if color is not None:
+            self.cfg["bg_color"] = [int(c) for c in color]
+        save_config(self.cfg)
+
+    def _set_bg_input_size(self, n):
+        """切换抠像分辨率（256/384/512），性能不足时调低。"""
+        self._worker.set_bg_input_size(n)
+        save_config(self.cfg)
+
+    def _choose_bg_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择背景图片", "",
+            "图片 (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if path:
+            self.set_bg_mode("image", image=path)
+
+    def _choose_bg_color(self):
+        cur = QColor(*self.cfg.get("bg_color", [46, 49, 56]))
+        c = QColorDialog.getColor(cur, self, "选择背景颜色")
+        if c.isValid():
+            self.set_bg_mode("solid",
+                             color=(c.red(), c.green(), c.blue()))
 
     def _place_default(self):
         """默认位置：屏幕右下角（直播时圆窗不挡中间画面）。"""
@@ -822,6 +975,42 @@ class CircleWindow(QWidget):
         menu.addAction(act_mirror)
         menu.addAction(act_green)
         menu.addAction(act_sharpen)
+
+        # 虚拟背景（人像抠像换背景）
+        bg_mode = str(self.cfg.get("bg_mode", "off"))
+        bg_menu = menu.addMenu("虚拟背景")
+        act_bg_off = bg_menu.addAction("关闭")
+        act_bg_off.setCheckable(True)
+        act_bg_off.setChecked(bg_mode == "off")
+        act_bg_off.triggered.connect(lambda _=False: self.set_bg_mode("off"))
+        act_bg_blur = bg_menu.addAction("背景虚化（模糊）")
+        act_bg_blur.setCheckable(True)
+        act_bg_blur.setChecked(bg_mode == "blur")
+        act_bg_blur.triggered.connect(lambda _=False: self.set_bg_mode("blur"))
+        act_bg_img = bg_menu.addAction("选择背景图片…")
+        act_bg_img.setCheckable(True)
+        act_bg_img.setChecked(bg_mode == "image")
+        act_bg_img.triggered.connect(self._choose_bg_image)
+        color_menu = bg_menu.addMenu("纯色背景")
+        cur_rgb = tuple(self.cfg.get("bg_color", [46, 49, 56]))
+        for label, rgb in self.BG_COLOR_PRESETS:
+            act = color_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(bg_mode == "solid" and cur_rgb == rgb)
+            act.triggered.connect(
+                lambda _=False, rgb=rgb: self.set_bg_mode("solid", color=rgb))
+        act_bg_custom = color_menu.addAction("自定义颜色…")
+        act_bg_custom.triggered.connect(self._choose_bg_color)
+        # 抠像分辨率（性能相关，帧率不足时调低）
+        cur_n = int(self.cfg.get("bg_input_size", 384))
+        perf_menu = bg_menu.addMenu(f"抠像分辨率（当前 {cur_n}）")
+        for n, label in ((256, "256（最快）"), (384, "384（平衡）"),
+                         (512, "512（最清晰）")):
+            act = perf_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_n == n)
+            act.triggered.connect(
+                lambda _=False, nv=n: self._set_bg_input_size(nv))
 
         # 独立运行时的可选组件：按键显示（合并启动时由 launcher 统一管理）
         if tools is None and _keyshow_mod is not None:

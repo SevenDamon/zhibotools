@@ -21,6 +21,7 @@ launcher_error.log
 
 # Local sandbox/recovery artifacts
 _acl_diag/
+_probe/
 
 # Local historical collaboration notes, not part of the public product
 /协作存档_HeadCam.md

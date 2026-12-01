@@ -212,6 +212,70 @@ def test_default_position():
         pass
 
 
+def test_bgseg():
+    print("[9] 虚拟背景（MODNet 抠像 + 时间平滑 + 合成）")
+    from bgseg import (BgSegmenter, composite, cover_resize, make_bg,
+                       model_path)
+    path = model_path(HERE)
+    check("抠像模型文件存在", os.path.exists(path))
+    seg = BgSegmenter(path, input_size=256)
+    if not seg.available():
+        print("  [SKIP] 抠像器不可用:", seg.error)
+        return
+    frame = np.zeros((480, 480, 3), np.uint8)
+    frame[100:380, 140:340] = (60, 160, 220)   # 模拟人脸区域
+    frame[:120, :] = (200, 120, 40)            # 背景
+    a = seg.segment(frame)
+    check("segment 返回正确尺寸", a is not None and a.shape == (256, 256))
+    check("alpha 在 0~1 范围",
+          a is not None and 0.0 <= float(a.min()) and float(a.max()) <= 1.0)
+    full = seg.current_alpha(480, 480)
+    check("current_alpha 缩放到目标尺寸",
+          full is not None and full.shape == (480, 480))
+    a2 = seg.segment(frame.copy())
+    if a2 is not None:
+        diff = float(np.abs(a2 - a).mean())
+        check("时间平滑生效（帧间差小）", diff < 0.5)
+    # 合成数学：alpha=1 保留人像，alpha=0 显示背景
+    crop = np.full((64, 64, 3), 100, np.uint8)
+    comp1 = composite(crop, np.ones((64, 64), np.float32), "solid",
+                      color=(10, 20, 30), feather=0)
+    check("alpha=1 时人像完全保留", int(comp1[0, 0, 0]) == 100)
+    comp0 = composite(crop, np.zeros((64, 64), np.float32), "solid",
+                      color=(10, 20, 30), feather=0)
+    check("alpha=0 时显示纯色背景（BGR）",
+          tuple(int(v) for v in comp0[0, 0]) == (30, 20, 10))
+    # 背景虚化：输出不应是全黑/空白
+    blur = make_bg(crop, "blur", blur_strength=1.0)
+    check("背景虚化输出正常", blur.shape == crop.shape
+          and float(blur.astype(int).sum()) > 0)
+    # 图片铺满缩放
+    img = np.zeros((100, 200, 3), np.uint8)
+    img[:] = (0, 128, 255)
+    cov = cover_resize(img, 64, 64)
+    check("图片铺满缩放尺寸正确", cov.shape == (64, 64, 3))
+
+
+def test_bg_menu():
+    print("[10] 虚拟背景菜单/配置持久化")
+    from PySide6.QtWidgets import QApplication
+    from headcam import CircleWindow, load_config, CONFIG_PATH
+    app = QApplication.instance() or QApplication([])
+    win = CircleWindow(load_config(), demo=True)
+    win.set_bg_mode("blur")
+    check("切换到背景虚化", win.cfg.get("bg_mode") == "blur")
+    win.set_bg_mode("solid", color=(1, 2, 3))
+    check("切换到纯色并记录颜色", win.cfg.get("bg_mode") == "solid"
+          and win.cfg.get("bg_color") == [1, 2, 3])
+    win.set_bg_mode("off")
+    check("关闭虚拟背景", win.cfg.get("bg_mode") == "off")
+    win.close()
+    try:
+        os.remove(CONFIG_PATH)
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     print("=" * 40)
     print("HeadCam 自测")
@@ -226,6 +290,8 @@ if __name__ == "__main__":
     test_quality()
     test_default_size()
     test_default_position()
+    test_bgseg()
+    test_bg_menu()
     try:
         os.remove(_LENA)
     except OSError:

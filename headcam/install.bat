@@ -27,7 +27,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/3] Downloading dependencies (PySide6 / OpenCV / NumPy + face model) ...
+echo [3/3] Downloading dependencies (PySide6 / OpenCV / NumPy / onnxruntime
+echo       + face model + virtual-background matting model) ...
 echo       This may take a while on slow networks ...
 python tools\fetch_deps.py
 if errorlevel 1 (

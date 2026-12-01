@@ -20,6 +20,7 @@ PACKAGES = [
     ("PySide6-Essentials", "6.11.1"),
     ("PySide6-Addons", "6.11.1"),
     ("shiboken6", "6.11.1"),
+    ("onnxruntime", None),               # 虚拟背景人像抠像推理
 ]
 
 UA = {"User-Agent": "dsh-fetch/1.0"}
@@ -96,10 +97,33 @@ def fetch_model():
     print("[model] 完成:", os.path.getsize(dest), "bytes")
 
 
+def fetch_bg_model():
+    """下载虚拟背景用的 MODNet 抠像模型（约 25MB，Apache-2.0）。
+    仓库里通常已自带；缺失时（例如单独分发源码压缩包）自动补下载。"""
+    dest = os.path.join(ROOT, "models",
+                        "modnet_photographic_portrait_matting.onnx")
+    if os.path.exists(dest) and os.path.getsize(dest) > 10_000_000:
+        print("[model] 虚拟背景模型已存在", dest)
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    url = ("https://github.com/Zeyi-Lin/HivisionIDPhotos/releases/download/"
+           "pretrained-model/modnet_photographic_portrait_matting.onnx")
+    print("[model] 下载虚拟背景抠像模型（约 25MB）...")
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
+        while True:
+            chunk = r.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    print("[model] 完成:", os.path.getsize(dest), "bytes")
+
+
 def main():
     os.makedirs(WHEELS_DIR, exist_ok=True)
     os.makedirs(LIBS_DIR, exist_ok=True)
     fetch_model()
+    fetch_bg_model()
     for pkg, ver in PACKAGES:
         tag = ver or "latest"
         print(f"[{pkg} {tag}]")

@@ -1,0 +1,18 @@
+MODNet 人像抠像模型（虚拟背景功能使用）
+========================================
+
+文件: modnet_photographic_portrait_matting.onnx
+用途: 圆形摄像头窗口的虚拟背景人像抠像（HeadCam 组件）
+
+来源与许可:
+  * MODNet: Trimap-Free Portrait Matting in Real Time
+    Zhanghan Ke, Jiayu Sun, Kaipeng Zhang, Qifei Wang, Rui Huang
+    AAAI 2022 — https://github.com/ZHKKKe/MODNet
+  * 模型权重以 Apache License 2.0 发布
+    (https://www.apache.org/licenses/LICENSE-2.0)。
+  * 本项目使用的 ONNX 版本取自 HivisionIDPhotos 发布页
+    (https://github.com/Zeyi-Lin/HivisionIDPhotos, Apache-2.0)
+    转出的 MODNet photographic 权重，仅用于推理。
+
+推理运行库: ONNX Runtime (Microsoft, MIT License)
+  https://github.com/microsoft/onnxruntime
