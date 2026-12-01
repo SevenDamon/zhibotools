@@ -112,6 +112,19 @@ class BgSegmenter:
                                   interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
 
 
+def adaptive_ema(interval, tau=0.15):
+    """按抠像更新间隔自适应平滑系数，把遮罩滞后控制在 ~tau 秒。
+
+    更新越快（间隔越小）可以越平滑；更新慢时必须放松平滑，否则
+    遮罩跟不上动作，合成画面会出现“虚影/拖尾”。
+    """
+    try:
+        interval = max(0.02, float(interval))
+    except Exception:  # noqa: BLE001
+        interval = 0.1
+    return max(0.15, min(0.85, 1.0 - interval / max(0.05, float(tau))))
+
+
 def solidify_alpha(a, th=0.25, close_frac=0.06):
     """填洞：把人像内部的“半透明空洞”填实，避免背景从人脸透出来。
 

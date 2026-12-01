@@ -274,6 +274,12 @@ def test_bgseg():
     fixed = solidify_alpha(hole)
     check("遮罩内部孔洞被填实", float(fixed[32, 32]) > 0.9)
     check("遮罩外部保持透明", float(fixed[2, 2]) == 0.0)
+    # 自适应平滑：更新慢时自动放松（防遮罩滞后产生虚影）
+    from bgseg import adaptive_ema
+    fast = adaptive_ema(0.05)
+    slow = adaptive_ema(0.40)
+    check("更新快时平滑较高", fast >= slow and 0.15 <= slow <= 0.85)
+    check("更新慢时平滑降低", slow < 0.5)
 
 
 def test_bg_menu():

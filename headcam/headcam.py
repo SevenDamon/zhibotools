@@ -86,9 +86,10 @@ DEFAULT_CONFIG = {
     "bg_color": [46, 49, 56],   # 纯色背景 RGB
     "bg_input_size": 384, # 抠像模型输入分辨率：256/384/512，越低越快
     "bg_ema": 0.65,       # 遮罩时间平滑系数：越大越稳（0~0.95）
+    "bg_smooth_mode": "auto",   # 画面稳定度：auto（自适应）/ stable / fast
     "bg_solidify": True,  # 防半透明：填实遮罩内部孔洞（异常光照下背景不透出）
     "bg_blur_strength": 1.0,    # 背景虚化强度
-    "bg_feather": 2.5,    # 抠像边缘羽化
+    "bg_feather": 1.8,    # 抠像边缘羽化（越小边缘越实、越不易出虚影）
 }
 
 
@@ -329,6 +330,7 @@ class CameraThread(QThread):
         self._bg_thread = None
         self._bg_img = None        # 背景图片缓存
         self._bg_img_path = ""
+        self._bg_last_t = None     # 上次抠像完成时间（用于自适应平滑）
 
     # ---- 供 GUI 线程调用的配置写入 ----
     def set_output_size(self, v):
@@ -417,6 +419,16 @@ class CameraThread(QThread):
         if seg is not None:
             seg.solidify = bool(on)
 
+    def set_bg_smooth_mode(self, mode):
+        """画面稳定度：auto 自适应 / stable 固定更平滑 / fast 固定更灵敏。"""
+        mode = mode if mode in ("auto", "stable", "fast") else "auto"
+        self.cfg["bg_smooth_mode"] = mode
+        if mode != "auto":
+            with self._bg_lock:
+                seg = self._bg
+            if seg is not None:
+                seg.set_ema(float(self.cfg.get("bg_ema", 0.5)))
+
     def _ensure_bg(self):
         """懒加载抠像器并启动后台推理线程（只启动一次）。"""
         if _bgseg_mod is None:
@@ -457,6 +469,13 @@ class CameraThread(QThread):
             if alpha is not None:
                 with self._bg_lock:
                     self._bg_alpha = alpha
+                # 自适应平滑：按实测更新间隔放宽/收紧遮罩平滑，压住滞后虚影
+                now = time.time()
+                if self._bg_last_t is not None:
+                    interval = now - self._bg_last_t
+                    if str(self.cfg.get("bg_smooth_mode", "auto")) == "auto":
+                        seg.set_ema(_bgseg_mod.adaptive_ema(interval))
+                self._bg_last_t = now
 
     def _load_bg_image(self):
         path = str(self.cfg.get("bg_image", "") or "")
@@ -490,7 +509,7 @@ class CameraThread(QThread):
                 image=img,
                 color=tuple(self.cfg.get("bg_color", [46, 49, 56])),
                 blur_strength=float(self.cfg.get("bg_blur_strength", 1.0)),
-                feather=float(self.cfg.get("bg_feather", 2.5)))
+                feather=float(self.cfg.get("bg_feather", 1.8)))
         except Exception:  # noqa: BLE001
             return crop
 
@@ -800,6 +819,24 @@ class CircleWindow(QWidget):
         self._worker.set_bg_solidify(bool(on))
         save_config(self.cfg)
 
+    BG_SMOOTH_LABELS = {"auto": "自动", "stable": "稳定优先", "fast": "跟手优先"}
+
+    def set_smooth_mode(self, mode):
+        """画面稳定度：auto 自适应 / stable 更平滑但稍慢 / fast 更灵敏。"""
+        mode = mode if mode in ("auto", "stable", "fast") else "auto"
+        self.cfg["bg_smooth_mode"] = mode
+        if mode == "stable":
+            self.cfg["bg_ema"] = 0.70
+            self.cfg["bg_feather"] = 2.5
+        elif mode == "fast":
+            self.cfg["bg_ema"] = 0.30
+            self.cfg["bg_feather"] = 1.2
+        else:
+            self.cfg["bg_ema"] = 0.50
+            self.cfg["bg_feather"] = 1.8
+        self._worker.set_bg_smooth_mode(mode)
+        save_config(self.cfg)
+
     def _choose_bg_image(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择背景图片", "",
@@ -1048,6 +1085,19 @@ class CircleWindow(QWidget):
             act.setChecked(cur_n == n)
             act.triggered.connect(
                 lambda _=False, nv=n: self._set_bg_input_size(nv))
+        # 画面稳定度（延迟/虚影调节）
+        cur_sm = str(self.cfg.get("bg_smooth_mode", "auto"))
+        smooth_menu = bg_menu.addMenu(
+            "画面稳定度（当前 %s）"
+            % self.BG_SMOOTH_LABELS.get(cur_sm, "自动"))
+        for label, key in (("自动（推荐）", "auto"),
+                           ("稳定优先（更平滑）", "stable"),
+                           ("跟手优先（更灵敏）", "fast")):
+            act = smooth_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_sm == key)
+            act.triggered.connect(
+                lambda _=False, k=key: self.set_smooth_mode(k))
 
         # 独立运行时的可选组件：按键显示（合并启动时由 launcher 统一管理）
         if tools is None and _keyshow_mod is not None:
