@@ -10,7 +10,7 @@ Windows 桌面直播辅助工具箱，把三个组件统一在一个进程和一
 ## 推荐使用：测试版 EXE
 
 从 [GitHub Releases](https://github.com/SevenDamon/zhibotools/releases) 下载
-`xiaotools-v0.1.0-test.exe`。程序只显示一个“直播工具箱”托盘图标，
+`xiaotools-v0.1.1-test.exe`。程序只显示一个“直播工具箱”托盘图标，
 右键可分别打开或关闭三个组件、调整按键显示设置或退出全部。
 主托盘的“关于作者…”可查看作者介绍与两个联系二维码。
 
